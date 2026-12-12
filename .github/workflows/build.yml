@@ -142,6 +142,17 @@ jobs:
           & "$root\vcpkg.exe" version
           "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Install build prerequisites (Linux)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Several vcpkg ports (libexif, ...) regenerate their build system with
+          # autotools; the runner image does not ship autoconf-archive.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf autoconf-archive automake libtool pkg-config
+
       - name: Bootstrap vcpkg (Linux)
         if: matrix.platform == 'linux'
         shell: bash
