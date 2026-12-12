@@ -82,6 +82,17 @@ int main(int argc, char **argv) {
     check(vips_image_get_height(image) == 240, "PPM height == 240");
     check(vips_image_get_bands(image) == 3, "PPM has 3 bands");
 
+    /* Materialise it: a buffer source is sequential, and the steps below read
+       the same image more than once (save, write_to_buffer, resize).  Reading
+       a sequential source twice is an error in libvips ("out of order read"). */
+    VipsImage *flat = vips_image_copy_memory(image);
+    check(flat != NULL, "materialise the PPM image");
+    if (flat == NULL) {
+        vips_error_exit(NULL);
+    }
+    g_object_unref(image);
+    image = flat;
+
     /* 3. JPEG round trip ------------------------------------------------ */
     void *jpeg = NULL;
     size_t jpeg_length = 0;
@@ -108,6 +119,16 @@ int main(int argc, char **argv) {
     }
     check(vips_image_get_width(thumb) == 64, "thumbnail width == 64");
     check(vips_image_get_height(thumb) == 48, "thumbnail height == 48 (aspect kept)");
+
+    /* Same reason as above: thumbnail_buffer() gives a sequential image and we
+       save it three times. */
+    VipsImage *thumb_flat = vips_image_copy_memory(thumb);
+    check(thumb_flat != NULL, "materialise the thumbnail");
+    if (thumb_flat == NULL) {
+        vips_error_exit(NULL);
+    }
+    g_object_unref(thumb);
+    thumb = thumb_flat;
 
     /* 5. every writer we ship ------------------------------------------ */
     void *png = NULL;

@@ -246,12 +246,21 @@ jobs:
           set -euo pipefail
           sdk=$(${{ matrix.python }} -c "import json;print(json.load(open('dist/meta.json'))['sdk_dir'])")
           echo "SDK: $sdk"
-          cmake -S tests/consumer -B build/consumer \
+
+          # Two consumers: one fully static (no libc at all), one linked the
+          # usual way (libvips static, C/C++ runtime shared).  Both must work.
+          cmake -S tests/consumer -B build/consumer-static \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$sdk" \
             -DCMAKE_EXE_LINKER_FLAGS="-static"
-          cmake --build build/consumer --parallel
-          for exe in build/consumer/bin/*; do
+          cmake --build build/consumer-static --parallel
+
+          cmake -S tests/consumer -B build/consumer-shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$sdk"
+          cmake --build build/consumer-shared --parallel
+
+          for exe in build/consumer-static/bin/* build/consumer-shared/bin/*; do
             echo ""
             echo "=== running $exe ==="
             "$exe"
@@ -273,8 +282,11 @@ jobs:
         run: |
           set -euo pipefail
           sdk=$(${{ matrix.python }} -c "import json;print(json.load(open('dist/meta.json'))['sdk_dir'])")
-          for exe in build/consumer/bin/*; do
-            bash tests/verify_static.sh "$exe" "$sdk"
+          for exe in build/consumer-static/bin/*; do
+            bash tests/verify_static.sh "$exe" "$sdk" --expect fully-static
+          done
+          for exe in build/consumer-shared/bin/*; do
+            bash tests/verify_static.sh "$exe" "$sdk" --expect system-only
           done
 
       - name: Summary
