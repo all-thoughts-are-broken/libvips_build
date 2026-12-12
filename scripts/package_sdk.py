@@ -374,6 +374,19 @@ def main() -> int:
         encoding="utf-8",
     )
 
+    # --- sanity checks -----------------------------------------------------
+    # A published SDK must not point back at the machine that built it, and it
+    # must not smuggle in a shared library.
+    build_root = str(installed).replace("\\", "/").lower()
+    for generated in cmake_dir.glob("*.cmake"):
+        text = generated.read_text(encoding="utf-8").replace("\\", "/").lower()
+        if build_root in text:
+            raise SystemExit(f"{generated.name} leaks the build-machine path {installed}")
+    for pattern in ("*.dll", "*.so", "*.so.*"):
+        leaked = sorted(sdk.rglob(pattern))
+        if leaked:
+            raise SystemExit(f"shared library leaked into the package: {leaked[0]}")
+
     # --- archive -----------------------------------------------------------
     out_dir.mkdir(parents=True, exist_ok=True)
     if spec["archive"] == "zip":
