@@ -14,6 +14,11 @@ import sys
 from pathlib import Path
 
 
+def archive_name(path: str) -> str:
+    """Basename that works for both Windows and POSIX paths."""
+    return str(path).replace("\\", "/").rsplit("/", 1)[-1]
+
+
 def main() -> int:
     if len(sys.argv) != 4:
         print(__doc__, file=sys.stderr)
@@ -34,7 +39,7 @@ def main() -> int:
         "| --- | --- | --- | --- |",
     ]
     for meta in metas:
-        archive = Path(meta["archive"]).name
+        archive = archive_name(meta["archive"])
         lines.append(
             f"| {meta['platform']}/{meta['arch']} | `{archive}` | "
             f"{meta['size_bytes'] / 1e6:.1f} MB | `{meta['sha256'][:16]}…` |"

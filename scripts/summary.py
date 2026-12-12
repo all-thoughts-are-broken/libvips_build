@@ -9,6 +9,11 @@ import sys
 from pathlib import Path
 
 
+def archive_name(path: str) -> str:
+    """Basename that works for both Windows and POSIX paths."""
+    return str(path).replace("\\", "/").rsplit("/", 1)[-1]
+
+
 def main() -> int:
     meta_file = Path("dist/meta.json")
     if not meta_file.is_file():
@@ -16,14 +21,14 @@ def main() -> int:
         return 1
 
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
-    archive_name = Path(meta["archive"]).name
+    archive = archive_name(meta["archive"])
 
     lines = [
         f"### libvips {meta['version']} — {meta['platform']}/{meta['arch']} static SDK",
         "",
         "| key | value |",
         "| --- | --- |",
-        f"| archive | `{archive_name}` |",
+        f"| archive | `{archive}` |",
         f"| size | {meta['size_bytes'] / 1e6:.1f} MB |",
         f"| sha256 | `{meta['sha256']}` |",
         f"| triplet | `{meta['triplet']}` |",
