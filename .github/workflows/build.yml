@@ -409,3 +409,21 @@ jobs:
               --notes-file combined-notes.md
           fi
           echo "published: https://github.com/${{ github.repository }}/releases/tag/${tag}"
+
+      - name: Verify the uploaded assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          rm -rf verify && mkdir verify
+          gh release download "$tag" --pattern '*.sha256' --dir verify --clobber
+          gh release download "$tag" --pattern '*.zip' --dir verify --clobber
+          gh release download "$tag" --pattern '*.tar.gz' --dir verify --clobber
+          cd verify
+          shopt -s nullglob
+          for checksum in *.sha256; do
+            sha256sum -c "$checksum"
+          done
+          ls -l

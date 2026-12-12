@@ -344,7 +344,9 @@ def main() -> int:
             "@INCLUDE_DIRS@": indent(include_lines),
             "@LIBRARIES@": indent(link_items),
             "@DEFINITIONS@": ";".join(defines),
-            "@EXTRA_PROPERTIES@": "\n".join(spec["extra_properties"]),
+            "@EXTRA_PROPERTIES@": "".join(
+                f"\n{line}" for line in spec["extra_properties"]
+            ),
             "@CPP_TARGET@": cpp_target,
         },
     )
