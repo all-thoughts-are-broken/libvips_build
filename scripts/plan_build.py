@@ -139,7 +139,8 @@ def main() -> int:
         "sha512": sha512,
         "build": "true" if build else "false",
         "publish": "true" if publish else "false",
-        "matrix": json.dumps([PLATFORM_MATRIX[p] for p in selected]),
+        "build_windows": "true" if "windows" in selected else "false",
+        "build_linux": "true" if "linux" in selected else "false",
     }
 
     for key, value in outputs.items():

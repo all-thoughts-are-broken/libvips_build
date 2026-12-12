@@ -2,13 +2,18 @@ name: build
 
 # Builds fully static libvips for Windows (MSVC, /MT) and Linux (GCC, .a) from
 # the upstream release tarball, packages each as a CMake SDK, verifies on a
-# clean runner that a consumer binary has no third-party runtime dependencies,
+# clean machine that a consumer binary has no third-party runtime dependencies,
 # and publishes both artefacts in one GitHub release.
+#
+# The Linux build runs inside a Debian 12 container on purpose: the static
+# archives are bound to the glibc they were built against, and building on the
+# (much newer) ubuntu-latest image would make them unlinkable on Debian 12,
+# Ubuntu 22.04, Deepin 23 and friends.
 #
 # Triggers
 #   schedule          - daily check for a new upstream libvips release
 #   push tags v*      - release that exact version
-#   workflow_dispatch - build a specific version on demand
+#   workflow_dispatch - build a specific version / platform on demand
 #   pull_request      - prove the pipeline still works (never publishes)
 
 on:
@@ -46,6 +51,7 @@ on:
       - 'cmake/**'
       - 'scripts/**'
       - 'tests/**'
+      - 'triplets/**'
       - 'vcpkg.json'
       - 'overlay-ports/**'
 
@@ -72,7 +78,8 @@ jobs:
       sha512: ${{ steps.plan.outputs.sha512 }}
       build: ${{ steps.plan.outputs.build }}
       publish: ${{ steps.plan.outputs.publish }}
-      matrix: ${{ steps.plan.outputs.matrix }}
+      build_windows: ${{ steps.plan.outputs.build_windows }}
+      build_linux: ${{ steps.plan.outputs.build_linux }}
     steps:
       - uses: actions/checkout@v4
 
@@ -97,22 +104,20 @@ jobs:
             echo "| --- | --- |"
             echo "| libvips version | \`${{ steps.plan.outputs.version }}\` |"
             echo "| source sha512 | \`${{ steps.plan.outputs.sha512 }}\` |"
+            echo "| windows | ${{ steps.plan.outputs.build_windows }} |"
+            echo "| linux | ${{ steps.plan.outputs.build_linux }} |"
             echo "| build | ${{ steps.plan.outputs.build }} |"
             echo "| publish | ${{ steps.plan.outputs.publish }} |"
-            echo "| matrix | \`${{ steps.plan.outputs.matrix }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  build:
-    name: Build static SDK (${{ matrix.platform }})
+  build-windows:
+    name: Build static SDK (windows)
     needs: plan
-    if: needs.plan.outputs.build == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    runs-on: ${{ matrix.os }}
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.build_windows == 'true'
+    runs-on: windows-latest
     timeout-minutes: 240
     env:
+      VCPKG_TRIPLET: x64-windows-static
       VCPKG_BUILD_TYPE: 'release'
     steps:
       - uses: actions/checkout@v4
@@ -121,7 +126,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ${{ matrix.python }} scripts/prepare_overlay.py \
+          python scripts/prepare_overlay.py \
             --version "${{ needs.plan.outputs.version }}" \
             --sha512 "${{ needs.plan.outputs.sha512 }}"
 
@@ -129,12 +134,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vcpkg-cache
-          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ matrix.triplet }}-${{ github.run_id }}
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-${{ github.run_id }}
           restore-keys: |
-            vcpkg-${{ env.VCPKG_COMMIT }}-${{ matrix.triplet }}-
+            vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-
 
-      - name: Bootstrap vcpkg (Windows)
-        if: matrix.platform == 'windows'
+      - name: Bootstrap vcpkg
         shell: pwsh
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'vcpkg'
@@ -145,38 +149,13 @@ jobs:
           & "$root\vcpkg.exe" version
           "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Install build prerequisites (Linux)
-        if: matrix.platform == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Several vcpkg ports (libexif, ...) regenerate their build system with
-          # autotools; the runner image does not ship autoconf-archive.
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            autoconf autoconf-archive automake libtool pkg-config
-
-      - name: Bootstrap vcpkg (Linux)
-        if: matrix.platform == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$RUNNER_TEMP/vcpkg"
-          if [ ! -d "$root" ]; then
-            git clone --depth 1 --branch "$VCPKG_REF" https://github.com/microsoft/vcpkg.git "$root"
-          fi
-          "$root/bootstrap-vcpkg.sh" -disableMetrics
-          "$root/vcpkg" version
-          echo "VCPKG_ROOT=$root" >> "$GITHUB_ENV"
-
-      - name: Install libvips and dependencies (Windows, /MT)
-        if: matrix.platform == 'windows'
+      - name: Install libvips and dependencies (static, /MT)
         shell: pwsh
         env:
           VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg-cache,readwrite'
         run: |
           & "$env:VCPKG_ROOT\vcpkg.exe" install `
-            --triplet "${{ matrix.triplet }}" `
+            --triplet "$env:VCPKG_TRIPLET" `
             --overlay-ports="$PWD/overlay-ports" `
             --overlay-triplets="$PWD/triplets" `
             --x-manifest-root="$PWD" `
@@ -184,34 +163,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed" }
           & "$env:VCPKG_ROOT\vcpkg.exe" list
 
-      - name: Install libvips and dependencies (Linux, static)
-        if: matrix.platform == 'linux'
-        shell: bash
-        env:
-          VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg-cache,readwrite'
-        run: |
-          set -euo pipefail
-          "$VCPKG_ROOT/vcpkg" install \
-            --triplet "${{ matrix.triplet }}" \
-            --overlay-ports="$PWD/overlay-ports" \
-            --overlay-triplets="$PWD/triplets" \
-            --x-manifest-root="$PWD" \
-            --clean-after-build
-          "$VCPKG_ROOT/vcpkg" list
-
       - name: Package CMake SDK
         shell: bash
         run: |
           set -euo pipefail
-          ${{ matrix.python }} scripts/package_sdk.py \
-            --installed "vcpkg_installed/${{ matrix.triplet }}" \
+          python scripts/package_sdk.py \
+            --installed "vcpkg_installed/${{ env.VCPKG_TRIPLET }}" \
             --version "${{ needs.plan.outputs.version }}" \
-            --triplet "${{ matrix.triplet }}" \
+            --triplet "${{ env.VCPKG_TRIPLET }}" \
             --out dist \
             --stage stage
 
-      - name: Build and run consumer test (Windows)
-        if: matrix.platform == 'windows'
+      - name: Build and run consumer test
         shell: pwsh
         run: |
           $meta = Get-Content dist/meta.json -Raw | ConvertFrom-Json
@@ -239,12 +202,115 @@ jobs:
             Pop-Location
           }
 
-      - name: Build and run consumer test (Linux)
-        if: matrix.platform == 'linux'
+      - name: Verify no DLL dependencies
+        shell: pwsh
+        run: |
+          $meta = Get-Content dist/meta.json -Raw | ConvertFrom-Json
+          Get-ChildItem build/run/*.exe | ForEach-Object {
+            & ./tests/verify_static.ps1 -Exe $_.FullName -Sdk $meta.sdk_dir
+            if (-not $?) { throw "static verification failed for $($_.Name)" }
+          }
+
+      - name: Summary
+        shell: bash
+        run: python scripts/summary.py
+
+      - name: Upload SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libvips-sdk-windows
+          path: |
+            dist/*.zip
+            dist/*.sha256
+            dist/RELEASE_NOTES.md
+            dist/meta.json
+          if-no-files-found: error
+          retention-days: 30
+
+  build-linux:
+    name: Build static SDK (linux)
+    needs: plan
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.build_linux == 'true'
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    timeout-minutes: 240
+    env:
+      VCPKG_TRIPLET: x64-linux
+      VCPKG_BUILD_TYPE: 'release'
+      DEBIAN_FRONTEND: 'noninteractive'
+    steps:
+      # The container image is bare Debian: install the tooling (git included)
+      # before checkout, because actions/checkout needs git.
+      - name: Install build prerequisites
         shell: bash
         run: |
           set -euo pipefail
-          sdk=$(${{ matrix.python }} -c "import json;print(json.load(open('dist/meta.json'))['sdk_dir'])")
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential git curl ca-certificates python3 \
+            autoconf autoconf-archive automake libtool pkg-config \
+            zip unzip tar xz-utils
+
+      - uses: actions/checkout@v4
+
+      - name: Prepare overlay port
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare_overlay.py \
+            --version "${{ needs.plan.outputs.version }}" \
+            --sha512 "${{ needs.plan.outputs.sha512 }}"
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-${{ github.run_id }}
+          restore-keys: |
+            vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-
+
+      - name: Bootstrap vcpkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/vcpkg"
+          if [ ! -d "$root" ]; then
+            git clone --depth 1 --branch "$VCPKG_REF" https://github.com/microsoft/vcpkg.git "$root"
+          fi
+          "$root/bootstrap-vcpkg.sh" -disableMetrics
+          "$root/vcpkg" version
+          echo "VCPKG_ROOT=$root" >> "$GITHUB_ENV"
+
+      - name: Install libvips and dependencies (static)
+        shell: bash
+        env:
+          VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg-cache,readwrite'
+        run: |
+          set -euo pipefail
+          "$VCPKG_ROOT/vcpkg" install \
+            --triplet "$VCPKG_TRIPLET" \
+            --overlay-ports="$PWD/overlay-ports" \
+            --overlay-triplets="$PWD/triplets" \
+            --x-manifest-root="$PWD" \
+            --clean-after-build
+          "$VCPKG_ROOT/vcpkg" list
+
+      - name: Package CMake SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/package_sdk.py \
+            --installed "vcpkg_installed/$VCPKG_TRIPLET" \
+            --version "${{ needs.plan.outputs.version }}" \
+            --triplet "$VCPKG_TRIPLET" \
+            --out dist \
+            --stage stage
+
+      - name: Build and run consumer test
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk=$(python3 -c "import json;print(json.load(open('dist/meta.json'))['sdk_dir'])")
           echo "SDK: $sdk"
 
           # Two consumers: one fully static (no libc at all), one linked the
@@ -266,22 +332,11 @@ jobs:
             "$exe"
           done
 
-      - name: Verify no DLL dependencies (Windows)
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          $meta = Get-Content dist/meta.json -Raw | ConvertFrom-Json
-          Get-ChildItem build/run/*.exe | ForEach-Object {
-            & ./tests/verify_static.ps1 -Exe $_.FullName -Sdk $meta.sdk_dir
-            if (-not $?) { throw "static verification failed for $($_.Name)" }
-          }
-
-      - name: Verify no shared library dependencies (Linux)
-        if: matrix.platform == 'linux'
+      - name: Verify no shared library dependencies
         shell: bash
         run: |
           set -euo pipefail
-          sdk=$(${{ matrix.python }} -c "import json;print(json.load(open('dist/meta.json'))['sdk_dir'])")
+          sdk=$(python3 -c "import json;print(json.load(open('dist/meta.json'))['sdk_dir'])")
           for exe in build/consumer-static/bin/*; do
             bash tests/verify_static.sh "$exe" "$sdk" --expect fully-static
           done
@@ -291,14 +346,13 @@ jobs:
 
       - name: Summary
         shell: bash
-        run: ${{ matrix.python }} scripts/summary.py
+        run: python3 scripts/summary.py
 
       - name: Upload SDK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: libvips-sdk-${{ matrix.platform }}
+          name: libvips-sdk-linux
           path: |
-            dist/*.zip
             dist/*.tar.gz
             dist/*.sha256
             dist/RELEASE_NOTES.md
@@ -308,10 +362,18 @@ jobs:
 
   release:
     name: Publish release
-    needs: [plan, build]
-    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.build == 'true'
+    needs: [plan, build-windows, build-linux]
+    if: |
+      always()
+      && needs.plan.outputs.publish == 'true'
+      && needs.plan.outputs.build == 'true'
+      && needs.build-windows.result != 'failure'
+      && needs.build-linux.result != 'failure'
+      && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           pattern: libvips-sdk-*
