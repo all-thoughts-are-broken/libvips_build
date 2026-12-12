@@ -79,6 +79,10 @@ target_link_options(app PRIVATE -static)
 `-static` 不是必须的：不加时你的程序会动态链接 glibc（正常做法），
 但 libvips 及其所有依赖仍然是静态的。CI 里两种方式都验证过。
 
+> **glibc 基线**：Linux 静态库在 **Debian 12 容器**（glibc 2.36 / GCC 12）里编译，
+> 所以能在 glibc ≥ 2.36 的发行版上直接链接（Debian 12+、Ubuntu 22.04+、Deepin 23…）。
+> RHEL 9（2.34）这类更老的系统请用 `-static` 生成完全静态的可执行文件，或自行在更老容器里重建。
+
 ### 包里有什么
 
 ```
@@ -128,12 +132,24 @@ OpenEXR、ImageMagick、OpenJPEG、FFT（fftw）。这些需要额外重量级�
 4. Linux：`readelf` 断言无 `PT_INTERP`、无 `NEEDED`（即完全静态），`ldd`/`file` 输出留档；
 5. 断言 SDK 目录里**不存在任何 `.dll` / `.so`**。
 
+### 构建环境
+
+| 平台 | 环境 | 产物 |
+| --- | --- | --- |
+| Windows | `windows-latest`（VS 2022，MSVC 14.4x，`x64-windows-static`） | `.zip`，约 50 MB |
+| Linux | `debian:bookworm` 容器（GCC 12，glibc 2.36，`x64-linux`） | `.tar.gz`，约 10 MB |
+
+两个平台都是 **release-only** 构建（overlay triplet 里 `set(VCPKG_BUILD_TYPE release)`），
+依赖版本由 vcpkg 提交 `5d4a3dc9`（标签 `2026.10.16`）锁定；libvips 本体则从上游对应版本的
+源码包构建，哈希在 CI 里现场计算并与 vcpkg 端口核对。
+
 ### 已知限制
 
 - **只有 Release**。Debug 配置通过 `MAP_IMPORTED_CONFIG_DEBUG` 映射到 Release 库，
   所以 Windows 上 Debug 构建请继续用 `/MT`（`MultiThreaded`，不是 `MultiThreadedDebug`）。
 - 只提供 **x64**（Windows `x64-windows-static`、Linux `x64-linux`）。ARM64 需要加矩阵。
-- Linux 静态库由 GCC 编译，动态链接时要求运行环境 glibc 兼容；要彻底摆脱 glibc 用 `-static`。
+- Linux 静态库绑定构建环境 glibc：本包在 Debian 12（glibc 2.36）里构建，可链接于 glibc ≥ 2.36
+  的系统；更老系统用 `-static`（完全静态，只受内核版本限制）。
 - 静态链接 LGPL 的 libvips 会让你的可执行文件成为衍生作品，**需要满足 LGPL**：
   提供可重新链接的手段（附上目标文件，或改用动态链接）。请自行评估合规性。
 
@@ -161,7 +177,7 @@ python scripts/package_sdk.py --installed vcpkg_installed/x64-windows-static `
 
 | 路径 | 作用 |
 | --- | --- |
-| `.github/workflows/build.yml` | 定时/手动/打标签触发：解析版本 → 两平台并行构建 → 打包 → 测试 → 发布 |
+| `.github/workflows/build.yml` | 定时/手动/打标签触发：解析版本 → 两平台构建 → 打包 → 测试 → 发布 |
 | `scripts/plan_build.py` | 决定构建哪个版本，算 tarball SHA512，判断是否已有 release |
 | `scripts/prepare_overlay.py` | 用版本号 + 哈希生成 vcpkg overlay port |
 | `scripts/package_sdk.py` | 把 vcpkg 安装树组装成 CMake 包并打 zip/tar.gz |
@@ -247,11 +263,24 @@ in-memory API, then inspects the binary:
 
 The SDK is also asserted to contain zero `.dll`/`.so` files.
 
+### Build environment
+
+| Platform | Environment | Artefact |
+| --- | --- | --- |
+| Windows | `windows-latest` (VS 2022, MSVC 14.4x, `x64-windows-static`) | `.zip`, ~50 MB |
+| Linux | `debian:bookworm` container (GCC 12, glibc 2.36, `x64-linux`) | `.tar.gz`, ~10 MB |
+
+Both are release-only builds (`set(VCPKG_BUILD_TYPE release)` in an overlay
+triplet).  Dependency versions are pinned by the vcpkg commit `5d4a3dc9`
+(tag `2026.10.16`); libvips itself is built from the matching upstream release
+tarball, whose hash is computed in CI and cross-checked against the vcpkg port.
+
 ### Limitations
 
 - Release build only (Debug consumers are mapped to it — keep using `/MT`).
 - x64 only.
-- Linux archives are GCC-built; linking dynamically needs a compatible glibc.
+- Linux archives were built in Debian 12 (glibc 2.36) and link on glibc >= 2.36
+  systems; older distributions should use `-static` or rebuild.
 - libvips is LGPL-2.1-or-later: static linking makes your binary a derivative
   work and requires you to allow relinking. Check your own compliance needs.
 

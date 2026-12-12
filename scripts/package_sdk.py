@@ -489,10 +489,15 @@ def sdk_readme(
             "libstdc++ dependency at runtime) link with `-static` — that is exactly how CI\n"
             "verifies this package."
         )
-        toolchain_note_zh = "静态库由 GCC 编译，需要与运行环境 glibc 兼容；要彻底摆脱 glibc 依赖请用 `-static`。\n"
+        toolchain_note_zh = (
+            "静态库在 Debian 12 容器里编译（glibc 2.36，GCC 12），因此在 glibc ≥ 2.36 的发行版上\n"
+            "可以直接链接（Debian 12+、Ubuntu 22.04+、Deepin 23、RHEL 9 不行）。更老的发行版要么\n"
+            "用 `-static` 彻底静态链接，要么在更老的容器里自行重建。\n"
+        )
         toolchain_note_en = (
-            "The archives are GCC-built and need a compatible glibc when linked dynamically;\n"
-            "use `-static` to remove that dependency entirely.\n"
+            "The archives were built in a Debian 12 container (glibc 2.36, GCC 12), so they link\n"
+            "directly on distributions with glibc >= 2.36 (Debian 12+, Ubuntu 22.04+, Deepin 23;\n"
+            "not RHEL 9).  Older systems should link with `-static`, or rebuild in an older image.\n"
         )
 
     return f"""# libvips {version} — {platform}/{arch} static SDK
