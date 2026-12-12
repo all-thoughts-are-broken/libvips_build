@@ -1,0 +1,11 @@
+# Static libraries from vcpkg_installed/<triplet>/lib that must NOT be linked
+# into consumers, one basename per line (no .lib suffix), case insensitive.
+#
+# vips and vips-cpp are always excluded automatically: they are exposed as
+# separate imported targets.
+#
+# Add entries here only when the "link everything" default breaks the build,
+# for example a library that duplicates symbols of another one:
+#
+#   gettext
+#   libgettextlib

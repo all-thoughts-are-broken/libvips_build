@@ -1,0 +1,47 @@
+# ---------------------------------------------------------------------------
+# libvips @VERSION@ -- self-contained static package for MSVC
+# https://github.com/all-thoughts-are-broken/libvips_build
+#
+# Usage:
+#   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+#   find_package(libvips CONFIG REQUIRED)
+#   target_link_libraries(app PRIVATE libvips::vips)          # C API
+#   target_link_libraries(app PRIVATE libvips::vips-cpp)      # C++ API
+# ---------------------------------------------------------------------------
+cmake_minimum_required(VERSION 3.15)
+
+set(libvips_VERSION "@VERSION@")
+set(libvips_VERSION_MAJOR "@MAJOR@")
+set(libvips_VERSION_MINOR "@MINOR@")
+set(libvips_VERSION_PATCH "@PATCH@")
+set(LIBVIPS_VERSION "${libvips_VERSION}")
+
+include("${CMAKE_CURRENT_LIST_DIR}/libvipsTargets.cmake")
+
+# Traditional (non-target) variables, for projects that do not use targets.
+set(LIBVIPS_INCLUDE_DIR "${libvips_PREFIX}/include")
+set(LIBVIPS_INCLUDE_DIRS "${libvips_PREFIX}/include")
+set(LIBVIPS_LIBRARY "${libvips_PREFIX}/lib/vips.lib")
+set(LIBVIPS_LIBRARIES libvips::vips)
+set(libvips_FOUND TRUE)
+set(LIBVIPS_FOUND TRUE)
+
+# --- static CRT guard ------------------------------------------------------
+# Every .lib in this package was compiled with /MT.  A consumer that links with
+# /MD gets LNK2038 ("RuntimeLibrary mismatch") or, worse, two CRTs in one
+# process.  Warn early and point at the fix.
+if(MSVC AND NOT LIBVIPS_ALLOW_DYNAMIC_CRT AND NOT LIBVIPS_SUPPRESS_CRT_WARNING)
+  if(NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "^MultiThreaded")
+    message(WARNING
+      "[libvips] This package is built with the static MSVC runtime (/MT).\n"
+      "          Set CMAKE_MSVC_RUNTIME_LIBRARY to \"MultiThreaded$<$<CONFIG:Debug>:Debug>\"\n"
+      "          (and policy CMP0091 to NEW), or set the target property\n"
+      "          MSVC_RUNTIME_LIBRARY to \"MultiThreaded\", before building your targets.\n"
+      "          Otherwise the link will fail with LNK2038/LNK4098.\n"
+      "          Set LIBVIPS_ALLOW_DYNAMIC_CRT=ON to silence this warning.")
+  endif()
+endif()
+
+if(COMMAND check_required_components)
+  check_required_components(libvips)
+endif()

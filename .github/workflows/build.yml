@@ -1,0 +1,250 @@
+name: build
+
+# Builds a fully static libvips (MSVC, /MT) from the upstream release tarball,
+# packages it as a CMake SDK, verifies that a consumer binary really has no DLL
+# dependencies, and publishes a GitHub release.
+#
+# Triggers
+#   schedule        - daily check for a new upstream libvips release
+#   push tags v*    - release that exact version
+#   workflow_dispatch - build a specific version on demand
+#   pull_request    - prove the pipeline still works (never publishes)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'libvips version to build, e.g. 8.19.0 (empty = latest upstream release)'
+        required: false
+        default: ''
+      publish:
+        description: 'Create a GitHub release for the built version'
+        type: boolean
+        default: true
+      force:
+        description: 'Rebuild even if a release for this version already exists'
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+  schedule:
+    # 19:23 UTC = 03:23 Asia/Shanghai
+    - cron: '23 19 * * *'
+  pull_request:
+    paths:
+      - '.github/workflows/build.yml'
+      - 'cmake/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'vcpkg.json'
+      - 'overlay-ports/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Pinned vcpkg release: keeps dependency versions reproducible.  The libvips
+  # port itself is overridden by our overlay port, so the version built here is
+  # whatever upstream published, not what vcpkg happens to ship.
+  VCPKG_REF: '2026.10.16'
+  VCPKG_COMMIT: '5d4a3dc90c0b3773f3bac81bf41297b54328f471'
+  VCPKG_TRIPLET: 'x64-windows-static'
+  VCPKG_BUILD_TYPE: 'release'
+
+jobs:
+  plan:
+    name: Resolve upstream version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      sha512: ${{ steps.plan.outputs.sha512 }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out what to build
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+          FORCE: ${{ inputs.force }}
+        run: python3 scripts/plan_build.py --github-output "$GITHUB_OUTPUT"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Build plan"
+            echo ""
+            echo "| key | value |"
+            echo "| --- | --- |"
+            echo "| libvips version | \`${{ steps.plan.outputs.version }}\` |"
+            echo "| source sha512 | \`${{ steps.plan.outputs.sha512 }}\` |"
+            echo "| build | ${{ steps.plan.outputs.build }} |"
+            echo "| publish | ${{ steps.plan.outputs.publish }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build static SDK
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare overlay port
+        shell: pwsh
+        run: |
+          python scripts/prepare_overlay.py `
+            --version "${{ needs.plan.outputs.version }}" `
+            --sha512 "${{ needs.plan.outputs.sha512 }}"
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-${{ github.run_id }}
+          restore-keys: |
+            vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-
+
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'vcpkg'
+          if (-not (Test-Path $root)) {
+            git clone --depth 1 --branch "$env:VCPKG_REF" https://github.com/microsoft/vcpkg.git $root
+          }
+          & "$root\bootstrap-vcpkg.bat" -disableMetrics
+          & "$root\vcpkg.exe" version
+          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install libvips and dependencies (static, /MT)
+        shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg-cache,readwrite'
+        run: |
+          & "$env:VCPKG_ROOT\vcpkg.exe" install `
+            --triplet "$env:VCPKG_TRIPLET" `
+            --overlay-ports="$PWD/overlay-ports" `
+            --x-manifest-root="$PWD" `
+            --clean-after-build
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed" }
+          & "$env:VCPKG_ROOT\vcpkg.exe" list
+
+      - name: Package CMake SDK
+        shell: pwsh
+        run: |
+          python scripts/package_sdk.py `
+            --installed "vcpkg_installed/$env:VCPKG_TRIPLET" `
+            --version "${{ needs.plan.outputs.version }}" `
+            --triplet "$env:VCPKG_TRIPLET" `
+            --out dist `
+            --stage stage
+          if ($LASTEXITCODE -ne 0) { throw "packaging failed" }
+
+      - name: Build and run consumer test
+        shell: pwsh
+        run: |
+          $meta = Get-Content dist/meta.json -Raw | ConvertFrom-Json
+          $sdk = $meta.sdk_dir
+          Write-Host "SDK: $sdk"
+
+          cmake -S tests/consumer -B build/consumer -A x64 `
+            -DCMAKE_PREFIX_PATH="$sdk" `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded"
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+
+          cmake --build build/consumer --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
+
+          New-Item -ItemType Directory -Force -Path build/run | Out-Null
+          Copy-Item build/consumer/bin/*.exe build/run/
+          Push-Location build/run
+          try {
+            Get-ChildItem *.exe | ForEach-Object {
+              Write-Host "`n=== running $($_.Name) ==="
+              & $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "$($_.Name) failed with exit code $LASTEXITCODE" }
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Verify no DLL dependencies
+        shell: pwsh
+        run: |
+          $meta = Get-Content dist/meta.json -Raw | ConvertFrom-Json
+          Get-ChildItem build/run/*.exe | ForEach-Object {
+            & ./tests/verify_static.ps1 -Exe $_.FullName -Sdk $meta.sdk_dir
+            if (-not $?) { throw "static verification failed for $($_.Name)" }
+          }
+
+      - name: Summary
+        shell: pwsh
+        run: |
+          $meta = Get-Content dist/meta.json -Raw | ConvertFrom-Json
+          @(
+            "### libvips $($meta.version) static SDK"
+            ""
+            "| key | value |"
+            "| --- | --- |"
+            "| archive | ``$([System.IO.Path]::GetFileName($meta.archive))`` |"
+            "| size | $([math]::Round($meta.size_bytes / 1MB, 1)) MB |"
+            "| sha256 | ``$($meta.sha256)`` |"
+            "| static libraries | $($meta.libs.Count) |"
+            "| system import libraries | $($meta.system_libs.Count) |"
+            "| C++ API | $($meta.has_cpp) |"
+            ""
+            "compile definitions: ``$($meta.defines -join ';')``"
+          ) >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libvips-sdk
+          path: |
+            dist/*.zip
+            dist/*.sha256
+            dist/RELEASE_NOTES.md
+            dist/meta.json
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish release
+    needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: libvips-sdk
+          path: dist
+
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          shopt -s nullglob
+          assets=(dist/*.zip dist/*.sha256)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag exists, uploading assets"
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" \
+              --title "libvips ${VERSION} (Windows x64, MSVC, fully static)" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi
+          echo "release ${tag} is available at https://github.com/${{ github.repository }}/releases/tag/${tag}"
