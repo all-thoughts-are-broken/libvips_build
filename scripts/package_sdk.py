@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """Turn a vcpkg static install tree into a self-contained CMake package.
 
-Input  : vcpkg_installed/<triplet>/  (headers, .lib files, licences)
-Output : <stage>/libvips-<ver>-windows-<arch>-msvc-static/
+Input  : vcpkg_installed/<triplet>/  (headers, static libs, licences)
+Output : <stage>/libvips-<ver>-<platform>-<arch>-<toolchain>-static/
              include/...                      merged public headers
-             lib/*.lib                        static libraries
+             lib/*.a | lib/*.lib              static libraries
              lib/cmake/libvips/*.cmake        package config + imported targets
              share/licenses/*.txt             third-party licence texts
              README.md, VERSION.txt
-         <out>/<name>.zip, .sha256, RELEASE_NOTES.md, meta.json
+         <out>/<name>.zip | .tar.gz, plus .sha256, RELEASE_NOTES.md, meta.json
 
 The generated CMake config is what makes this package usable at all: upstream
 libvips installs pkg-config files only, and those are not usable for a static
-MSVC build (they do not even list the codec libraries).
+build (they do not even list the codec libraries).
+
+Platform differences handled here:
+  * Windows: .lib files, /MT static CRT, needs the static-compilation macros
+    for GLib/Cairo and a pile of Windows system import libraries.
+  * Linux:   .a files, archives wrapped in --start-group/--end-group because
+    GNU ld resolves symbols in order, plus -pthread and libm/libdl/librt.
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ import hashlib
 import json
 import shutil
 import sys
+import tarfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,15 +36,18 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CMAKE_TEMPLATES = REPO_ROOT / "cmake"
 
-ARCH_BY_TRIPLET = {
-    "x64-windows-static": "x64",
-    "arm64-windows-static": "arm64",
-    "x86-windows-static": "x86",
+# triplet -> (platform, arch, toolchain)
+TRIPLETS = {
+    "x64-windows-static": ("windows", "x64", "msvc"),
+    "arm64-windows-static": ("windows", "arm64", "msvc"),
+    "x86-windows-static": ("windows", "x86", "msvc"),
+    "x64-linux": ("linux", "x64", "gcc"),
+    "arm64-linux": ("linux", "arm64", "gcc"),
 }
 
-# Import libraries from the Windows SDK that the static stack needs.  A few
-# extra entries are harmless: link.exe ignores libraries nothing references.
-SYSTEM_LIBS = [
+# Windows SDK import libraries needed by the static stack.  A few extra entries
+# are harmless: link.exe ignores libraries nothing references.
+SYSTEM_LIBS_WINDOWS = [
     "advapi32",
     "bcrypt",
     "comdlg32",
@@ -68,10 +78,14 @@ SYSTEM_LIBS = [
     "wsock32",
 ]
 
+# System libraries every Linux build of this stack needs.  Listed after the
+# archive group; libc/libstdc++ come from the compiler driver.
+SYSTEM_LIBS_LINUX = ["m", "pthread", "dl", "rt"]
+
 # Macros that switch GLib/Cairo headers from __declspec(dllimport) to plain
 # extern declarations when the libraries are linked statically.  They are
 # harmless when a header does not use them.
-STATIC_DEFINES = [
+STATIC_DEFINES_WINDOWS = [
     "G_STATIC_COMPILATION",
     "GLIB_STATIC_COMPILATION",
     "GOBJECT_STATIC_COMPILATION",
@@ -80,12 +94,29 @@ STATIC_DEFINES = [
     "CAIRO_WIN32_STATIC_BUILD",
 ]
 
-REQUIRED_HEADERS = [
-    "vips/vips.h",
-    "vips/version.h",
-    "glib.h",
-    "glib-object.h",
-]
+PLATFORMS = {
+    "windows": {
+        "lib_suffix": ".lib",
+        "system_libs": SYSTEM_LIBS_WINDOWS,
+        "defines": STATIC_DEFINES_WINDOWS,
+        "extra_properties": [],
+        "archive": "zip",
+        "group_archives": False,
+    },
+    "linux": {
+        "lib_suffix": ".a",
+        "system_libs": SYSTEM_LIBS_LINUX,
+        "defines": [],
+        "extra_properties": [
+            '  INTERFACE_COMPILE_OPTIONS "-pthread"',
+            '  INTERFACE_LINK_OPTIONS "-pthread"',
+        ],
+        "archive": "tgz",
+        "group_archives": True,
+    },
+}
+
+REQUIRED_HEADERS = ["vips/vips.h", "vips/version.h", "glib.h", "glib-object.h"]
 
 
 def sha256_of(path: Path) -> str:
@@ -105,11 +136,23 @@ def render(template: Path, replacements: dict[str, str]) -> str:
     return text
 
 
-def collect_static_libs(installed: Path) -> list[Path]:
+def library_key(path: Path) -> str:
+    """libglib-2.0.a -> glib-2.0, vips.lib -> vips."""
+    name = path.name
+    for suffix in (".lib", ".a"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    if name.startswith("lib"):
+        name = name[3:]
+    return name.lower()
+
+
+def collect_static_libs(installed: Path, suffix: str) -> list[Path]:
     libs: list[Path] = []
     for directory in (installed / "lib", installed / "lib" / "manual-link"):
         if directory.is_dir():
-            libs.extend(sorted(p for p in directory.glob("*.lib") if p.is_file()))
+            libs.extend(sorted(p for p in directory.glob(f"*{suffix}") if p.is_file()))
     return libs
 
 
@@ -119,8 +162,7 @@ def collect_include_dirs(installed: Path) -> list[str]:
         rel = glibconfig.parent.relative_to(installed).as_posix()
         if rel not in candidates:
             candidates.append(rel)
-    existing = [rel for rel in candidates if (installed / rel).is_dir()]
-    return existing
+    return [rel for rel in candidates if (installed / rel).is_dir()]
 
 
 def collect_pc_defines(installed: Path) -> list[str]:
@@ -158,7 +200,8 @@ def main() -> int:
     parser.add_argument("--installed", required=True, help="vcpkg_installed/<triplet>")
     parser.add_argument("--version", required=True, help="libvips version, e.g. 8.19.0")
     parser.add_argument("--triplet", default="x64-windows-static")
-    parser.add_argument("--out", default="dist", help="directory for zip/sha256/notes")
+    parser.add_argument("--platform", choices=sorted(PLATFORMS), help="override the triplet's platform")
+    parser.add_argument("--out", default="dist", help="directory for the archive and metadata")
     parser.add_argument("--stage", default="stage", help="directory for the unpacked SDK")
     parser.add_argument(
         "--exclude-libs",
@@ -172,11 +215,19 @@ def main() -> int:
     if not installed.is_dir():
         raise SystemExit(f"installed tree not found: {installed}")
 
+    platform, arch, toolchain = TRIPLETS.get(
+        args.triplet, (args.triplet.split("-")[0], "x64", "unknown")
+    )
+    if args.platform:
+        platform = args.platform
+    if platform not in PLATFORMS:
+        raise SystemExit(f"unsupported platform: {platform}")
+
+    spec = PLATFORMS[platform]
     version = args.version.strip().lstrip("v")
     major, minor, patch = (version.split(".") + ["0", "0"])[:3]
-    arch = ARCH_BY_TRIPLET.get(args.triplet, args.triplet.split("-")[0])
 
-    name = f"libvips-{version}-windows-{arch}-msvc-static"
+    name = f"libvips-{version}-{platform}-{arch}-{toolchain}-static"
     if args.variant:
         name += f"-{args.variant}"
 
@@ -205,18 +256,24 @@ def main() -> int:
     # therefore never part of the transitive link list.
     own_targets = {"vips", "vips-cpp"}
     shipped: list[Path] = []
-    for lib in collect_static_libs(installed):
-        if lib.stem.lower() in exclusions:
+    for lib in collect_static_libs(installed, spec["lib_suffix"]):
+        key = library_key(lib)
+        if key in exclusions:
             print(f"  skipping excluded library: {lib.name}")
             continue
         shutil.copy2(lib, lib_dir / lib.name)
-        if lib.stem.lower() not in own_targets:
+        if key not in own_targets:
             shipped.append(lib)
 
-    for required in ("vips.lib",):
-        if not (lib_dir / required).is_file():
-            raise SystemExit(f"missing {required} in {installed}/lib")
-    has_cpp = (lib_dir / "vips-cpp.lib").is_file()
+    vips_lib_name = next(
+        (p.name for p in lib_dir.iterdir() if library_key(p) == "vips"), None
+    )
+    if vips_lib_name is None:
+        raise SystemExit(f"missing the libvips library in {installed}/lib")
+    cpp_lib_name = next(
+        (p.name for p in lib_dir.iterdir() if library_key(p) == "vips-cpp"), None
+    )
+    has_cpp = cpp_lib_name is not None
 
     # --- licences ----------------------------------------------------------
     licences_dir = sdk / "share" / "licenses"
@@ -229,13 +286,25 @@ def main() -> int:
 
     # --- CMake package -----------------------------------------------------
     include_dirs = collect_include_dirs(installed)
+    # Extra header roots such as lib/glib-2.0/include (where glibconfig.h lives)
+    # must travel with the package at the same relative path the config uses.
+    for rel in include_dirs:
+        if rel.startswith("include"):
+            continue
+        shutil.copytree(installed / rel, sdk / rel, dirs_exist_ok=True)
     defines: list[str] = []
-    for define in STATIC_DEFINES + collect_pc_defines(installed):
+    for define in spec["defines"] + collect_pc_defines(installed):
         if define not in defines:
             defines.append(define)
 
-    link_items = [f'"${{_libvips_prefix}}/lib/{lib.name}"' for lib in shipped]
-    link_items += [f'"{lib}"' for lib in SYSTEM_LIBS]
+    archive_paths = [f'"${{_libvips_prefix}}/lib/{lib.name}"' for lib in shipped]
+    system = [f'"{lib}"' for lib in spec["system_libs"]]
+    if spec["group_archives"]:
+        # GNU ld resolves archives in order and static libraries are heavily
+        # interdependent, so let it rescan the whole set.
+        link_items = ['"-Wl,--start-group"'] + archive_paths + ['"-Wl,--end-group"'] + system
+    else:
+        link_items = archive_paths + system
 
     include_lines = [f'"${{_libvips_prefix}}/{rel}"' for rel in include_dirs]
 
@@ -245,7 +314,7 @@ def main() -> int:
                 "add_library(libvips::vips-cpp STATIC IMPORTED)",
                 "set_target_properties(libvips::vips-cpp PROPERTIES",
                 '  IMPORTED_CONFIGURATIONS "RELEASE"',
-                '  IMPORTED_LOCATION_RELEASE "${_libvips_prefix}/lib/vips-cpp.lib"',
+                f'  IMPORTED_LOCATION_RELEASE "${{_libvips_prefix}}/lib/{cpp_lib_name}"',
                 '  MAP_IMPORTED_CONFIG_DEBUG "RELEASE"',
                 '  MAP_IMPORTED_CONFIG_RELWITHDEBINFO "RELEASE"',
                 '  MAP_IMPORTED_CONFIG_MINSIZEREL "RELEASE"',
@@ -253,6 +322,7 @@ def main() -> int:
                 '  INTERFACE_INCLUDE_DIRECTORIES "${_libvips_include_dirs}"',
                 f'  INTERFACE_COMPILE_DEFINITIONS "{";".join(defines)}"',
                 '  INTERFACE_LINK_LIBRARIES "libvips::vips"',
+                *spec["extra_properties"],
                 ")",
             ]
         )
@@ -265,9 +335,12 @@ def main() -> int:
         CMAKE_TEMPLATES / "libvipsTargets.cmake.in",
         {
             "@VERSION@": version,
+            "@PLATFORM@": platform,
+            "@VIPS_LIB@": vips_lib_name,
             "@INCLUDE_DIRS@": indent(include_lines),
             "@LIBRARIES@": indent(link_items),
             "@DEFINITIONS@": ";".join(defines),
+            "@EXTRA_PROPERTIES@": "\n".join(spec["extra_properties"]),
             "@CPP_TARGET@": cpp_target,
         },
     )
@@ -280,6 +353,8 @@ def main() -> int:
             "@MAJOR@": major,
             "@MINOR@": minor,
             "@PATCH@": patch,
+            "@PLATFORM@": platform,
+            "@VIPS_LIB@": vips_lib_name,
         },
     )
     (cmake_dir / "libvipsConfig.cmake").write_text(config, encoding="utf-8", newline="\n")
@@ -294,32 +369,48 @@ def main() -> int:
 
     # --- documentation -----------------------------------------------------
     (sdk / "VERSION.txt").write_text(f"{version}\n", encoding="utf-8")
-    (sdk / "README.md").write_text(sdk_readme(name, version, arch, has_cpp), encoding="utf-8")
+    (sdk / "README.md").write_text(
+        sdk_readme(name, version, platform, arch, has_cpp, vips_lib_name, cpp_lib_name),
+        encoding="utf-8",
+    )
 
     # --- archive -----------------------------------------------------------
     out_dir.mkdir(parents=True, exist_ok=True)
-    archive = out_dir / f"{name}.zip"
-    if archive.exists():
-        archive.unlink()
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
-        for path in sorted(sdk.rglob("*")):
-            if path.is_file():
-                bundle.write(path, arcname=f"{name}/{path.relative_to(sdk).as_posix()}")
+    if spec["archive"] == "zip":
+        archive = out_dir / f"{name}.zip"
+        if archive.exists():
+            archive.unlink()
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
+            for path in sorted(sdk.rglob("*")):
+                if path.is_file():
+                    bundle.write(path, arcname=f"{name}/{path.relative_to(sdk).as_posix()}")
+    else:
+        archive = out_dir / f"{name}.tar.gz"
+        if archive.exists():
+            archive.unlink()
+        with tarfile.open(archive, "w:gz") as bundle:
+            for path in sorted(sdk.rglob("*")):
+                if path.is_file():
+                    bundle.add(path, arcname=f"{name}/{path.relative_to(sdk).as_posix()}")
 
     digest = sha256_of(archive)
-    (out_dir / f"{name}.zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+    (out_dir / f"{archive.name}.sha256").write_text(
+        f"{digest}  {archive.name}\n", encoding="utf-8"
+    )
 
     meta = {
         "version": version,
-        "triplet": args.triplet,
+        "platform": platform,
         "arch": arch,
+        "toolchain": toolchain,
+        "triplet": args.triplet,
         "variant": args.variant,
         "sdk_dir": str(sdk),
         "archive": str(archive),
         "sha256": digest,
         "size_bytes": archive.stat().st_size,
         "libs": [lib.name for lib in shipped],
-        "system_libs": SYSTEM_LIBS,
+        "system_libs": spec["system_libs"],
         "defines": defines,
         "include_dirs": include_dirs,
         "has_cpp": has_cpp,
@@ -329,63 +420,94 @@ def main() -> int:
     (out_dir / "RELEASE_NOTES.md").write_text(release_notes(meta, name), encoding="utf-8")
 
     print(f"SDK   : {sdk}")
-    print(f"zip   : {archive} ({archive.stat().st_size / 1e6:.1f} MB)")
+    print(f"archive: {archive} ({archive.stat().st_size / 1e6:.1f} MB)")
     print(f"sha256: {digest}")
-    print(f"libs  : {len(shipped)} static libraries + {len(SYSTEM_LIBS)} system import libraries")
-    print(f"defs  : {';'.join(defines)}")
+    print(f"libs  : {len(shipped)} static libraries + {len(spec['system_libs'])} system libraries")
+    if defines:
+        print(f"defs  : {';'.join(defines)}")
     return 0
 
 
-def sdk_readme(name: str, version: str, arch: str, has_cpp: bool) -> str:
+def sdk_readme(
+    name: str,
+    version: str,
+    platform: str,
+    arch: str,
+    has_cpp: bool,
+    vips_lib: str,
+    cpp_lib: str | None,
+) -> str:
     cpp_line = (
-        "  target_link_libraries(app PRIVATE libvips::vips-cpp)   # C++ API\n"
+        f"  target_link_libraries(app PRIVATE libvips::vips-cpp)   # C++ API\n"
         if has_cpp
         else ""
     )
-    return f"""# libvips {version} -- static MSVC SDK ({arch})
+    if platform == "windows":
+        runtime_cmake = (
+            "if(POLICY CMP0091)\n"
+            "  cmake_policy(SET CMP0091 NEW)\n"
+            "endif()\n"
+            "# /MT is mandatory: this SDK was built with the static CRT\n"
+            'set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")\n'
+        )
+        runtime_zh = (
+            "MSVC 运行库是 `/MT` 静态链接。最终产物不需要任何 DLL，也不需要安装 VC++ 运行库。\n"
+            "**消费方必须同样使用 `/MT`**，否则链接会报 LNK2038。"
+        )
+        runtime_en = (
+            "The MSVC runtime is linked statically (`/MT`). The resulting binary needs no DLLs\n"
+            "and no VC++ redistributable. **Consumers must also use `/MT`**, otherwise the link\n"
+            "fails with LNK2038."
+        )
+        toolchain_note_zh = ""
+        toolchain_note_en = ""
+    else:
+        runtime_cmake = ""
+        runtime_zh = (
+            "所有依赖都是静态 `.a`。想要**完全静态**的可执行文件（不依赖 glibc/libstdc++），\n"
+            "在链接时加 `-static`；本包的 CI 就是这么验证的。"
+        )
+        runtime_en = (
+            "Every dependency is a static `.a`. For a **fully static** executable (no glibc /\n"
+            "libstdc++ dependency at runtime) link with `-static` — that is exactly how CI\n"
+            "verifies this package."
+        )
+        toolchain_note_zh = "静态库由 GCC 编译，需要与运行环境 glibc 兼容；要彻底摆脱 glibc 依赖请用 `-static`。\n"
+        toolchain_note_en = (
+            "The archives are GCC-built and need a compatible glibc when linked dynamically;\n"
+            "use `-static` to remove that dependency entirely.\n"
+        )
 
-Self-contained, fully static build of libvips. No DLLs, no VC++ redistributable,
-no third-party runtime files: link and ship a single .exe.
+    return f"""# libvips {version} — {platform}/{arch} static SDK
+
+Self-contained, fully static build of libvips.
 
 ## 中文
 
 这是一个**完全静态**的 libvips：所有依赖（glib/gobject、libjpeg-turbo、libpng、
-libtiff、libwebp、lcms2、libexif、zlib、expat 等）都已编成 .lib，MSVC 运行库
-也是 `/MT` 静态链接。最终产物不需要任何 DLL，也不需要安装 VC++ 运行库。
-
+libtiff、libwebp、lcms2、libexif、zlib、expat 等）都已编成静态库。
+{runtime_zh}
+{toolchain_note_zh}
 ```cmake
 cmake_minimum_required(VERSION 3.20)
 project(app CXX)
 
-if(POLICY CMP0091)
-  cmake_policy(SET CMP0091 NEW)
-endif()
-# 必须使用静态运行库，否则链接会报 LNK2038
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-
-find_package(libvips CONFIG REQUIRED)          # 本目录加入 CMAKE_PREFIX_PATH
+{runtime_cmake}find_package(libvips CONFIG REQUIRED)          # 本目录加入 CMAKE_PREFIX_PATH
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE libvips::vips)
 {cpp_line}```
 
 ## English
 
-This is a **fully static** libvips: every dependency (glib/gobject, libjpeg-turbo,
-libpng, libtiff, libwebp, lcms2, libexif, zlib, expat, ...) is a static .lib and the
-MSVC runtime is linked statically (`/MT`). The resulting binary needs no DLLs and no
-VC++ redistributable.
-
+A **fully static** libvips: every dependency (glib/gobject, libjpeg-turbo, libpng,
+libtiff, libwebp, lcms2, libexif, zlib, expat, ...) is a static library.
+{runtime_en}
+{toolchain_note_en}
 ```cmake
 cmake_minimum_required(VERSION 3.20)
 project(app CXX)
 
-if(POLICY CMP0091)
-  cmake_policy(SET CMP0091 NEW)
-endif()
-# /MT is mandatory, otherwise the link fails with LNK2038
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-
-find_package(libvips CONFIG REQUIRED)          # add this directory to CMAKE_PREFIX_PATH
+{runtime_cmake}find_package(libvips CONFIG REQUIRED)          # add this directory to CMAKE_PREFIX_PATH
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE libvips::vips)
 {cpp_line}```
@@ -395,52 +517,59 @@ Layout:
 | Path | Contents |
 | --- | --- |
 | `include/` | public headers (libvips + all dependencies) |
-| `lib/*.lib` | static libraries |
+| `lib/` | static libraries (`{vips_lib}`{f", `{cpp_lib}`" if cpp_lib else ""}, ...) |
 | `lib/cmake/libvips/` | `libvipsConfig.cmake`, imported targets |
 | `share/licenses/` | licence texts of every bundled component |
 
 Only the Release build is provided; Debug consumers map to it automatically
-(`MAP_IMPORTED_CONFIG_DEBUG`).  Keep using `/MT` even in Debug builds.
+(`MAP_IMPORTED_CONFIG_DEBUG`).
 """
 
 
 def release_notes(meta: dict, name: str) -> str:
-    return f"""# libvips {meta['version']} — Windows {meta['arch']}, MSVC, fully static
+    platform = meta["platform"]
+    if platform == "windows":
+        runtime = "MSVC runtime linked statically (`/MT`); no `VCRUNTIME140.dll`, no `MSVCP140.dll`, no `ucrtbase.dll`."
+        check = "`dumpbin /dependents` on a consumer binary; only Windows system DLLs may appear."
+        static_note = "the package contains no `.dll` files at all."
+    else:
+        runtime = "archives only; no `.so` files are shipped or required."
+        check = "`ldd` and `file` on a consumer linked with `-static`: it must report a statically linked executable."
+        static_note = "the package contains no `.so` files at all."
 
-Self-contained static libvips for MSVC, built from the official
-`libvips/libvips` v{meta['version']} release tarball.
+    return f"""# libvips {meta['version']} — {platform}/{meta['arch']}, {meta['toolchain']}, fully static
+
+Self-contained static libvips for {platform}, built from the official
+`libvips/libvips` v{meta['version']} release tarball with vcpkg.
 
 ## Asset
 
 | | |
 | --- | --- |
-| File | `{name}.zip` |
+| File | `{name}.{'zip' if platform == 'windows' else 'tar.gz'}` |
 | Size | {meta['size_bytes'] / 1e6:.1f} MB |
 | SHA256 | `{meta['sha256']}` |
-| Triplet | `{meta['triplet']}` (static CRT, `/MT`) |
+| Triplet | `{meta['triplet']}` |
 | C++ API | {'yes' if meta['has_cpp'] else 'no'} |
 
 ## What "static" means here
 
 * every dependency is a static library (`{len(meta['libs'])}` of them);
-* the MSVC runtime is linked statically (`/MT`) — no `VCRUNTIME140.dll`,
-  no `MSVCP140.dll`, no `ucrtbase.dll` dependency;
-* the package contains no `.dll` files at all.
+* {runtime}
+* {static_note}
 
 CI proves it on every build: a consumer program is compiled against this SDK,
-linked, executed, and its import table is checked with `dumpbin /dependents`.
-Only Windows system DLLs may appear.
+linked, executed, and its dependencies are inspected — {check}
 
 ## Usage
 
 ```cmake
-if(POLICY CMP0091)
-  cmake_policy(SET CMP0091 NEW)
-endif()
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 find_package(libvips CONFIG REQUIRED)
 target_link_libraries(app PRIVATE libvips::vips)      # or libvips::vips-cpp
 ```
+
+See `README.md` inside the archive for the full instructions (including the
+`/MT` requirement on Windows and `-static` on Linux).
 
 ## Licence
 

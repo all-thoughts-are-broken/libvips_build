@@ -1,14 +1,15 @@
 name: build
 
-# Builds a fully static libvips (MSVC, /MT) from the upstream release tarball,
-# packages it as a CMake SDK, verifies that a consumer binary really has no DLL
-# dependencies, and publishes a GitHub release.
+# Builds fully static libvips for Windows (MSVC, /MT) and Linux (GCC, .a) from
+# the upstream release tarball, packages each as a CMake SDK, verifies on a
+# clean runner that a consumer binary has no third-party runtime dependencies,
+# and publishes both artefacts in one GitHub release.
 #
 # Triggers
-#   schedule        - daily check for a new upstream libvips release
-#   push tags v*    - release that exact version
+#   schedule          - daily check for a new upstream libvips release
+#   push tags v*      - release that exact version
 #   workflow_dispatch - build a specific version on demand
-#   pull_request    - prove the pipeline still works (never publishes)
+#   pull_request      - prove the pipeline still works (never publishes)
 
 on:
   workflow_dispatch:
@@ -53,8 +54,6 @@ env:
   # whatever upstream published, not what vcpkg happens to ship.
   VCPKG_REF: '2026.10.16'
   VCPKG_COMMIT: '5d4a3dc90c0b3773f3bac81bf41297b54328f471'
-  VCPKG_TRIPLET: 'x64-windows-static'
-  VCPKG_BUILD_TYPE: 'release'
 
 jobs:
   plan:
@@ -93,30 +92,46 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:
-    name: Build static SDK
+    name: Build static SDK (${{ matrix.platform }})
     needs: plan
     if: needs.plan.outputs.build == 'true'
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            os: windows-latest
+            triplet: x64-windows-static
+            python: python
+          - platform: linux
+            os: ubuntu-latest
+            triplet: x64-linux
+            python: python3
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 240
+    env:
+      VCPKG_BUILD_TYPE: 'release'
     steps:
       - uses: actions/checkout@v4
 
       - name: Prepare overlay port
-        shell: pwsh
+        shell: bash
         run: |
-          python scripts/prepare_overlay.py `
-            --version "${{ needs.plan.outputs.version }}" `
+          set -euo pipefail
+          ${{ matrix.python }} scripts/prepare_overlay.py \
+            --version "${{ needs.plan.outputs.version }}" \
             --sha512 "${{ needs.plan.outputs.sha512 }}"
 
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
         with:
           path: vcpkg-cache
-          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-${{ github.run_id }}
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ matrix.triplet }}-${{ github.run_id }}
           restore-keys: |
-            vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-
+            vcpkg-${{ env.VCPKG_COMMIT }}-${{ matrix.triplet }}-
 
-      - name: Bootstrap vcpkg
+      - name: Bootstrap vcpkg (Windows)
+        if: matrix.platform == 'windows'
         shell: pwsh
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'vcpkg'
@@ -127,31 +142,60 @@ jobs:
           & "$root\vcpkg.exe" version
           "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Install libvips and dependencies (static, /MT)
+      - name: Bootstrap vcpkg (Linux)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/vcpkg"
+          if [ ! -d "$root" ]; then
+            git clone --depth 1 --branch "$VCPKG_REF" https://github.com/microsoft/vcpkg.git "$root"
+          fi
+          "$root/bootstrap-vcpkg.sh" -disableMetrics
+          "$root/vcpkg" version
+          echo "VCPKG_ROOT=$root" >> "$GITHUB_ENV"
+
+      - name: Install libvips and dependencies (Windows, /MT)
+        if: matrix.platform == 'windows'
         shell: pwsh
         env:
           VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg-cache,readwrite'
         run: |
           & "$env:VCPKG_ROOT\vcpkg.exe" install `
-            --triplet "$env:VCPKG_TRIPLET" `
+            --triplet "${{ matrix.triplet }}" `
             --overlay-ports="$PWD/overlay-ports" `
             --x-manifest-root="$PWD" `
             --clean-after-build
           if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed" }
           & "$env:VCPKG_ROOT\vcpkg.exe" list
 
-      - name: Package CMake SDK
-        shell: pwsh
+      - name: Install libvips and dependencies (Linux, static)
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg-cache,readwrite'
         run: |
-          python scripts/package_sdk.py `
-            --installed "vcpkg_installed/$env:VCPKG_TRIPLET" `
-            --version "${{ needs.plan.outputs.version }}" `
-            --triplet "$env:VCPKG_TRIPLET" `
-            --out dist `
-            --stage stage
-          if ($LASTEXITCODE -ne 0) { throw "packaging failed" }
+          set -euo pipefail
+          "$VCPKG_ROOT/vcpkg" install \
+            --triplet "${{ matrix.triplet }}" \
+            --overlay-ports="$PWD/overlay-ports" \
+            --x-manifest-root="$PWD" \
+            --clean-after-build
+          "$VCPKG_ROOT/vcpkg" list
 
-      - name: Build and run consumer test
+      - name: Package CMake SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ${{ matrix.python }} scripts/package_sdk.py \
+            --installed "vcpkg_installed/${{ matrix.triplet }}" \
+            --version "${{ needs.plan.outputs.version }}" \
+            --triplet "${{ matrix.triplet }}" \
+            --out dist \
+            --stage stage
+
+      - name: Build and run consumer test (Windows)
+        if: matrix.platform == 'windows'
         shell: pwsh
         run: |
           $meta = Get-Content dist/meta.json -Raw | ConvertFrom-Json
@@ -179,7 +223,26 @@ jobs:
             Pop-Location
           }
 
-      - name: Verify no DLL dependencies
+      - name: Build and run consumer test (Linux)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk=$(${{ matrix.python }} -c "import json;print(json.load(open('dist/meta.json'))['sdk_dir'])")
+          echo "SDK: $sdk"
+          cmake -S tests/consumer -B build/consumer \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$sdk" \
+            -DCMAKE_EXE_LINKER_FLAGS="-static"
+          cmake --build build/consumer --parallel
+          for exe in build/consumer/bin/*; do
+            echo ""
+            echo "=== running $exe ==="
+            "$exe"
+          done
+
+      - name: Verify no DLL dependencies (Windows)
+        if: matrix.platform == 'windows'
         shell: pwsh
         run: |
           $meta = Get-Content dist/meta.json -Raw | ConvertFrom-Json
@@ -188,31 +251,27 @@ jobs:
             if (-not $?) { throw "static verification failed for $($_.Name)" }
           }
 
-      - name: Summary
-        shell: pwsh
+      - name: Verify no shared library dependencies (Linux)
+        if: matrix.platform == 'linux'
+        shell: bash
         run: |
-          $meta = Get-Content dist/meta.json -Raw | ConvertFrom-Json
-          @(
-            "### libvips $($meta.version) static SDK"
-            ""
-            "| key | value |"
-            "| --- | --- |"
-            "| archive | ``$([System.IO.Path]::GetFileName($meta.archive))`` |"
-            "| size | $([math]::Round($meta.size_bytes / 1MB, 1)) MB |"
-            "| sha256 | ``$($meta.sha256)`` |"
-            "| static libraries | $($meta.libs.Count) |"
-            "| system import libraries | $($meta.system_libs.Count) |"
-            "| C++ API | $($meta.has_cpp) |"
-            ""
-            "compile definitions: ``$($meta.defines -join ';')``"
-          ) >> $env:GITHUB_STEP_SUMMARY
+          set -euo pipefail
+          sdk=$(${{ matrix.python }} -c "import json;print(json.load(open('dist/meta.json'))['sdk_dir'])")
+          for exe in build/consumer/bin/*; do
+            bash tests/verify_static.sh "$exe" "$sdk"
+          done
+
+      - name: Summary
+        shell: bash
+        run: ${{ matrix.python }} scripts/summary.py
 
       - name: Upload SDK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: libvips-sdk
+          name: libvips-sdk-${{ matrix.platform }}
           path: |
             dist/*.zip
+            dist/*.tar.gz
             dist/*.sha256
             dist/RELEASE_NOTES.md
             dist/meta.json
@@ -227,8 +286,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: libvips-sdk
-          path: dist
+          pattern: libvips-sdk-*
+          path: artifacts
+
+      - name: Combine release notes
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/combine_release_notes.py artifacts "${VERSION}" combined-notes.md
+          cat combined-notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create or update the GitHub release
         env:
@@ -238,13 +305,17 @@ jobs:
           set -euo pipefail
           tag="v${VERSION}"
           shopt -s nullglob
-          assets=(dist/*.zip dist/*.sha256)
+          assets=(artifacts/*/*.zip artifacts/*/*.tar.gz artifacts/*/*.sha256)
+          if [ ${#assets[@]} -eq 0 ]; then
+            echo "no assets to publish" >&2
+            exit 1
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "release $tag exists, uploading assets"
             gh release upload "$tag" "${assets[@]}" --clobber
           else
             gh release create "$tag" "${assets[@]}" \
-              --title "libvips ${VERSION} (Windows x64, MSVC, fully static)" \
-              --notes-file dist/RELEASE_NOTES.md
+              --title "libvips ${VERSION} (static: Windows MSVC + Linux GCC)" \
+              --notes-file combined-notes.md
           fi
-          echo "release ${tag} is available at https://github.com/${{ github.repository }}/releases/tag/${tag}"
+          echo "published: https://github.com/${{ github.repository }}/releases/tag/${tag}"

@@ -100,8 +100,9 @@ int main(int argc, char **argv) {
     }
 
     /* 4. thumbnail (resize + load in one step) --------------------------- */
-    VipsImage *thumb = vips_thumbnail_buffer(jpeg, jpeg_length, 64, NULL);
-    check(thumb != NULL, "thumbnail_buffer(64)");
+    VipsImage *thumb = NULL;
+    check(vips_thumbnail_buffer(jpeg, jpeg_length, &thumb, 64, NULL) == 0,
+          "thumbnail_buffer(64)");
     if (thumb == NULL) {
         vips_error_exit(NULL);
     }

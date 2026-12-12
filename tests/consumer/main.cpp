@@ -56,16 +56,18 @@ int main(int argc, char **argv) {
     VImage thumbnail = image.thumbnail_image(50);
     check(thumbnail.width() == 50, "VImage::thumbnail_image(50)");
 
+    void *jpeg = nullptr;
     size_t jpeg_length = 0;
-    void *jpeg = thumbnail.write_to_buffer(".jpg[Q=88]", &jpeg_length);
+    thumbnail.write_to_buffer(".jpg[Q=88]", &jpeg, &jpeg_length);
     check(jpeg != nullptr && jpeg_length > 256, "VImage::write_to_buffer(.jpg)");
 
     if (jpeg != nullptr) {
         VImage back = VImage::new_from_buffer(jpeg, jpeg_length, "");
         check(back.width() == 50, "reload JPEG produced by the C++ API");
 
+        void *png = nullptr;
         size_t png_length = 0;
-        void *png = back.write_to_buffer(".png", &png_length);
+        back.write_to_buffer(".png", &png, &png_length);
         check(png != nullptr && png_length > 8, "VImage::write_to_buffer(.png)");
         if (png != nullptr) {
             check(std::memcmp(png, "\x89PNG\r\n\x1a\n", 8) == 0, "PNG signature");

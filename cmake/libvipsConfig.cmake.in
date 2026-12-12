@@ -11,6 +11,7 @@
 cmake_minimum_required(VERSION 3.15)
 
 set(libvips_VERSION "@VERSION@")
+set(libvips_PLATFORM "@PLATFORM@")
 set(libvips_VERSION_MAJOR "@MAJOR@")
 set(libvips_VERSION_MINOR "@MINOR@")
 set(libvips_VERSION_PATCH "@PATCH@")
@@ -21,7 +22,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/libvipsTargets.cmake")
 # Traditional (non-target) variables, for projects that do not use targets.
 set(LIBVIPS_INCLUDE_DIR "${libvips_PREFIX}/include")
 set(LIBVIPS_INCLUDE_DIRS "${libvips_PREFIX}/include")
-set(LIBVIPS_LIBRARY "${libvips_PREFIX}/lib/vips.lib")
+set(LIBVIPS_LIBRARY "${libvips_PREFIX}/lib/@VIPS_LIB@")
 set(LIBVIPS_LIBRARIES libvips::vips)
 set(libvips_FOUND TRUE)
 set(LIBVIPS_FOUND TRUE)
@@ -30,7 +31,8 @@ set(LIBVIPS_FOUND TRUE)
 # Every .lib in this package was compiled with /MT.  A consumer that links with
 # /MD gets LNK2038 ("RuntimeLibrary mismatch") or, worse, two CRTs in one
 # process.  Warn early and point at the fix.
-if(MSVC AND NOT LIBVIPS_ALLOW_DYNAMIC_CRT AND NOT LIBVIPS_SUPPRESS_CRT_WARNING)
+if(libvips_PLATFORM STREQUAL "windows" AND MSVC
+   AND NOT LIBVIPS_ALLOW_DYNAMIC_CRT AND NOT LIBVIPS_SUPPRESS_CRT_WARNING)
   if(NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "^MultiThreaded")
     message(WARNING
       "[libvips] This package is built with the static MSVC runtime (/MT).\n"
