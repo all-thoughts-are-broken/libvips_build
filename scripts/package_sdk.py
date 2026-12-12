@@ -244,13 +244,24 @@ def main() -> int:
     if not headers_src.is_dir():
         raise SystemExit(f"no include/ directory in {installed}")
     shutil.copytree(headers_src, sdk / "include")
+
+    include_dirs = collect_include_dirs(installed)
+    # Extra header roots such as lib/glib-2.0/include (where glibconfig.h lives)
+    # must travel with the package at the same relative path the config uses.
+    for rel in include_dirs:
+        if rel.startswith("include"):
+            continue
+        shutil.copytree(installed / rel, sdk / rel, dirs_exist_ok=True)
+
     for header in REQUIRED_HEADERS:
-        if not (sdk / "include" / header).is_file():
-            raise SystemExit(f"missing required header after copy: include/{header}")
+        if not any((sdk / rel / header).is_file() for rel in include_dirs):
+            raise SystemExit(
+                f"missing required header {header} in any of: {', '.join(include_dirs)}"
+            )
 
     # --- static libraries --------------------------------------------------
     lib_dir = sdk / "lib"
-    lib_dir.mkdir()
+    lib_dir.mkdir(exist_ok=True)
     exclusions = load_exclusions(Path(args.exclude_libs))
     # vips / vips-cpp are always shipped, but exposed as separate targets and
     # therefore never part of the transitive link list.
@@ -285,13 +296,6 @@ def main() -> int:
             shutil.copy2(copyright_file, licences_dir / f"{port}.txt")
 
     # --- CMake package -----------------------------------------------------
-    include_dirs = collect_include_dirs(installed)
-    # Extra header roots such as lib/glib-2.0/include (where glibconfig.h lives)
-    # must travel with the package at the same relative path the config uses.
-    for rel in include_dirs:
-        if rel.startswith("include"):
-            continue
-        shutil.copytree(installed / rel, sdk / rel, dirs_exist_ok=True)
     defines: list[str] = []
     for define in spec["defines"] + collect_pc_defines(installed):
         if define not in defines:

@@ -31,6 +31,22 @@ import urllib.request
 
 API_ROOT = "https://api.github.com/repos/libvips/libvips"
 TARBALL_URL = "https://github.com/libvips/libvips/archive/v{version}.tar.gz"
+
+# One entry per platform we can build; the workflow turns this into a job matrix.
+PLATFORM_MATRIX = {
+    "windows": {
+        "platform": "windows",
+        "os": "windows-latest",
+        "triplet": "x64-windows-static",
+        "python": "python",
+    },
+    "linux": {
+        "platform": "linux",
+        "os": "ubuntu-latest",
+        "triplet": "x64-linux",
+        "python": "python3",
+    },
+}
 USER_AGENT = "libvips_build (+https://github.com/all-thoughts-are-broken/libvips_build)"
 
 
@@ -109,11 +125,21 @@ def main() -> int:
     if already_published and not force and event != "pull_request":
         build = False
 
+    platforms_input = (os.environ.get("PLATFORMS_INPUT") or "all").strip().lower()
+    if platforms_input in ("", "all", "*"):
+        selected = list(PLATFORM_MATRIX)
+    else:
+        selected = [p.strip() for p in platforms_input.split(",") if p.strip()]
+    unknown = [p for p in selected if p not in PLATFORM_MATRIX]
+    if not selected or unknown:
+        raise SystemExit(f"unknown platform selection: {platforms_input!r}")
+
     outputs = {
         "version": version,
         "sha512": sha512,
         "build": "true" if build else "false",
         "publish": "true" if publish else "false",
+        "matrix": json.dumps([PLATFORM_MATRIX[p] for p in selected]),
     }
 
     for key, value in outputs.items():
@@ -125,7 +151,8 @@ def main() -> int:
                 handle.write(f"{key}={value}\n")
 
     print(
-        f"\nlibvips {version}: build={'yes' if build else 'no (release exists)'} "
+        f"\nlibvips {version}: platforms={','.join(selected)} "
+        f"build={'yes' if build else 'no (release exists)'} "
         f"publish={'yes' if publish else 'no'}",
         file=sys.stderr,
     )

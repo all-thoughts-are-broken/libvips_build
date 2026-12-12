@@ -26,6 +26,14 @@ on:
         description: 'Rebuild even if a release for this version already exists'
         type: boolean
         default: false
+      platforms:
+        description: 'Platforms to build'
+        type: choice
+        options:
+          - all
+          - windows
+          - linux
+        default: all
   push:
     tags:
       - 'v*'
@@ -64,6 +72,7 @@ jobs:
       sha512: ${{ steps.plan.outputs.sha512 }}
       build: ${{ steps.plan.outputs.build }}
       publish: ${{ steps.plan.outputs.publish }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
 
@@ -76,6 +85,7 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version }}
           PUBLISH_INPUT: ${{ inputs.publish }}
           FORCE: ${{ inputs.force }}
+          PLATFORMS_INPUT: ${{ inputs.platforms }}
         run: python3 scripts/plan_build.py --github-output "$GITHUB_OUTPUT"
 
       - name: Summary
@@ -89,6 +99,7 @@ jobs:
             echo "| source sha512 | \`${{ steps.plan.outputs.sha512 }}\` |"
             echo "| build | ${{ steps.plan.outputs.build }} |"
             echo "| publish | ${{ steps.plan.outputs.publish }} |"
+            echo "| matrix | \`${{ steps.plan.outputs.matrix }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:
@@ -98,15 +109,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows
-            os: windows-latest
-            triplet: x64-windows-static
-            python: python
-          - platform: linux
-            os: ubuntu-latest
-            triplet: x64-linux
-            python: python3
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     env:
