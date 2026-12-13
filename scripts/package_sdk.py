@@ -196,6 +196,11 @@ def indent(lines: list[str], prefix: str = "  ") -> str:
 
 
 def main() -> int:
+    # Windows 控制台默认不是 UTF-8（cp1252），直接 print 中文会抛 UnicodeEncodeError
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--installed", required=True, help="vcpkg_installed/<triplet>")
     parser.add_argument("--version", required=True, help="libvips version, e.g. 8.19.0")
