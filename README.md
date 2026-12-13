@@ -292,6 +292,16 @@ toolchain plus autotools (Linux), CMake ≥ 3.20, Python 3.
 
 ---
 
+## 中文文档
+
+本仓库附带一份 libvips 中文手册（基于 8.19.0，示例都在本仓库发布的静态包上跑通）：
+
+- 分章阅读：[docs/zh/README.md](docs/zh/README.md)
+- 单文件版：[docs/zh/libvips-中文手册.md](docs/zh/libvips-中文手册.md)
+- 重新生成单文件：`docs/zh/build-single.sh`
+
+英文文档请以官方为准：<https://www.libvips.org/API/current/>。
+
 ## Licence
 
 Build scripts: MIT (see [LICENSE](LICENSE)).
