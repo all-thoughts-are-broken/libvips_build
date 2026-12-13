@@ -58,6 +58,28 @@ if (vips_type_find("VipsOperation", "text") == 0)
 - 「算子（operation）」= 可通过名字调用的操作，C 里对应 `vips_<名字>()`，命令行对应 `vips <名字>`
 - 示例统一用 `VIPS_INIT(argv[0])` 初始化，程序末尾 `vips_shutdown()`
 
+## 配套示例代码
+
+`docs/zh/examples/` 下是本手册里出现的全部示例程序（C 与 C++ 各若干），可以直接编译运行：
+
+```sh
+cd docs/zh/examples
+cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/libvips-8.19.0-<平台>-static
+cmake --build build --parallel
+./build/ex01     # 先跑 ex01，它会生成 test.jpg 供其它示例使用
+```
+
+| 文件 | 演示内容 |
+| --- | --- |
+| `ex01.c` | 生成测试图、读写、内存缓冲区 |
+| `ex02.c` | 缩略图的各种尺寸语义 |
+| `ex03.c` | 裁剪 + 缩放 + 锐化 + 数组参数 + TIFF 平铺 |
+| `ex04.c` | 元数据枚举、错误缓冲、顺序访问物化、统计 |
+| `ex05.cpp` | C++ 链式调用、`VOption` |
+| `ex06.c` | 混合模式合成、直方图、中值滤波 |
+| `ex07.c` | 文件名选项语法、`VipsArrayDouble` 用法 |
+| `ex08.c` | 用 `vips_image_get_as_string` 打印全部头部字段 |
+
 ## 单文件版
 
 不想在多个文件间跳转的话，`docs/zh/libvips-中文手册.md` 是全部章节拼成的单文件（约 4000 行），适合离线阅读、全文搜索和打印。内容变动后重新生成：
