@@ -249,7 +249,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git curl ca-certificates python3 \
             autoconf autoconf-archive automake libtool pkg-config m4 \
-            bison flex zip unzip tar xz-utils
+            bison flex nasm zip unzip tar xz-utils
 
       - uses: actions/checkout@v4
 

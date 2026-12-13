@@ -380,6 +380,19 @@ def main() -> int:
         encoding="utf-8",
     )
 
+    # --- SIMD 断言 ---------------------------------------------------------
+    # libjpeg-turbo 的 SIMD 汇编要靠 nasm 编译。缺 nasm 时端口会**静默退化成纯 C**，
+    # 解码/编码慢 2~3 倍。这里直接检查静态库里有没有 jsimd_ 符号，防止再次静默退化。
+    jpeg_libs = [p for p in shipped if p.name.lower() in ("jpeg.lib", "libjpeg.a")]
+    if jpeg_libs:
+        blob = jpeg_libs[0].read_bytes()
+        if b"jsimd_" not in blob:
+            raise SystemExit(
+                f"{jpeg_libs[0].name} 里找不到 jsimd_ 符号：libjpeg-turbo 没编 SIMD，"
+                "解码/编码会慢 2~3 倍。构建环境请确认装了 nasm。"
+            )
+        print("  SIMD: libjpeg-turbo 含 SIMD 实现 ✅")
+
     # --- sanity checks -----------------------------------------------------
     # A published SDK must not point back at the machine that built it, and it
     # must not smuggle in a shared library.
